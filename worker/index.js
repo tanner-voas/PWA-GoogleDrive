@@ -415,7 +415,14 @@ export class AccountCoordinator {
    }
    if(segments[2]==='apps'&&/^[a-z][a-z0-9-]{0,31}$/.test(segments[3]||'')){
     const appId=segments[3];
-    if(segments[4]==='head'&&method==='GET'){const h=await this.head(id,appId);return json({head:h.head});}
+    if(appId==='storyforge'&&segments[4]==='erase-story'&&method==='POST')return this.eraseStory(id,payload);
+    if(appId==='storyforge'&&segments[4]==='commit'&&await this.ctx.storage.get('story-erasure:'+id))return error(409,'A permanent story deletion is in progress.');
+    if(segments[4]==='head'&&method==='GET'){const h=await this.head(id,appId);
+     if(appId==='storyforge'){
+      const job=await this.ctx.storage.get('story-erasure:'+id);
+      if(job&&h.head?.id===job.next){const result=await this.eraseStory(id,{action:'advance',story:job.story});if(!result.ok)return result;if((await result.json()).pending)return error(503,'Finishing permanent story deletion. Retry sync.');}
+     }
+     return json({head:h.head});}
     if(segments[4]==='history'&&method==='GET'){
      const folder=await this.appFolder(id,appId);if(!folder)return json({history:[]});const files=(await this.list(folder)).filter(f=>/^r_[\w-]+\.json$/.test(f.name));const history=[];
      for(const f of files){try{const item=JSON.parse(await this.content(f.id));history.push({id:item.id,at:item.at,parent:item.parent});}catch{}}
@@ -456,7 +463,7 @@ export class AccountCoordinator {
        try{
          const pruneKey=`last-prune:${folder}`;
          const lastPrune=await this.ctx.storage.get(pruneKey)||0;
-         if(Date.now()-lastPrune>24*3600000){
+         if(Date.now()-lastPrune>24*3600000&&!(await this.ctx.storage.get('story-erasure:'+id))){
            await this.maintenance('retention_prune',classifyRequest('POST',path)?.app||'other',()=>this.prune(folder,revision.id));
            await this.ctx.storage.put(pruneKey,Date.now());
          }
@@ -531,7 +538,62 @@ export class AccountCoordinator {
   }
   return error(404,'Unknown profile operation');
  }
- async collectGarbage(){
+ async eraseStory(profile,payload){
+  const storage=this.ctx.storage,key='story-erasure:'+profile;
+  const story=payload.story;if(typeof story!=='string'||!/^[-\w]{1,100}$/.test(story))return error(400,'Invalid story identity');
+  let job=await storage.get(key);
+  if(job&&job.story!==story)return error(409,'Finish the other pending story deletion first.');
+  const status=()=>json({pending:!!job,index:job?.index??0,total:job?.count??0});
+  if(payload.action==='status')return status();
+  if(payload.action==='begin'){
+   if(job)return status();
+   const h=await this.head(profile,'storyforge');
+   if(!h.head||h.head.id!==payload.expected)return error(409,'Workspace changed before deletion.');
+   const files=(await this.list(h.folder)).filter(f=>/^r_[\w-]+\.json$/.test(f.name));
+   const ids=files.map(f=>f.name.slice(2,-5)).sort();
+   if(!Array.isArray(payload.inventory)||JSON.stringify(ids)!==JSON.stringify([...payload.inventory].sort()))return error(409,'Retained backups changed. Retry deletion.');
+   const changes=payload.changes;
+   if(!Array.isArray(changes)||!changes.some(c=>c.id===h.head.id)||new Set(changes.map(c=>c.id)).size!==changes.length)return error(400,'Invalid deletion plan');
+   const objects=(await this.folders(false)).objects;
+   for(const c of changes){
+    if(!ids.includes(c.id)||c.meta?.layout?.kind!=='account-v3')return error(400,'Invalid replacement backup');
+    checkRevision({...h.head,sections:c.sections,meta:c.meta});
+    const hashes=[...new Set(Object.values(c.sections))],found=await this.resolveObjects(objects,hashes);
+    if(hashes.some(hash=>!found.has(hash)))return error(409,'Replacement backup is incomplete.');
+   }
+   // Chunk the persisted plan below the per-value Durable Object storage limit.
+   const plan=JSON.stringify(changes),parts=Math.ceil(plan.length/20000);
+   job={story,folder:h.folder,headFile:h.file.id,old:h.head.id,next:rand(),index:0,count:changes.length,parts};
+   await storage.transaction(async tx=>{for(let i=0;i<parts;i++)await tx.put(key+':part:'+i,plan.slice(i*20000,(i+1)*20000));await tx.put(key,job);});
+   return status();
+  }
+  if(payload.action!=='advance'||!job)return error(409,'Reopen the current workspace and check deletion status.');
+  let source='';for(let i=0;i<job.parts;i++)source+=await storage.get(key+':part:'+i);
+  const changes=JSON.parse(source);
+  if(job.index<job.count){
+   const c=changes[job.index],file=(await this.list(job.folder,'r_'+c.id+'.json'))[0];
+   if(!file)return error(409,'A retained backup is missing.');
+   const before=checkRevision(JSON.parse(await this.content(file.id)));
+   const keep=new Set(Object.values(c.sections)),removed=[...new Set(Object.values(before.sections))].filter(v=>!keep.has(v));
+   for(let i=0;i<removed.length;i+=64)await storage.put(Object.fromEntries(removed.slice(i,i+64).map(v=>[key+':hash:'+v,true])));
+   await this.replaceJSON(file.id,JSON.stringify({...before,sections:c.sections,meta:c.meta}));
+   job.index++;await storage.put(key,job);return status();
+  }
+  const h=await this.head(profile,'storyforge');
+  if(h.head.id===job.old){
+   const c=changes.find(c=>c.id===job.old),next={...h.head,sections:c.sections,meta:c.meta,id:job.next,parent:job.old,operationId:job.next,at:new Date().toISOString()};
+   const name='r_'+next.id+'.json';if(!(await this.list(job.folder,name)).length)await this.createJSON(job.folder,name,JSON.stringify(next));
+   await this.replaceJSON(job.headFile,JSON.stringify(next));
+  }else if(h.head.id!==job.next)return error(409,'Unexpected cloud head during deletion.');
+  const prefix=key+':hash:',batch=await storage.list({prefix,limit:64});
+  if(batch.size){
+   const hashes=new Set([...batch.keys()].map(k=>k.slice(prefix.length)));
+   await this.collectGarbage(hashes);await storage.delete([...batch.keys()]);return status();
+  }
+  await storage.transaction(async tx=>{for(let i=0;i<job.parts;i++)await tx.delete(key+':part:'+i);await tx.delete(key);});
+  return json({pending:false,head:job.next});
+ }
+ async collectGarbage(targets=null){
   const folders=await this.folders(false);if(!folders?.profiles||!folders?.objects)return;
   const referenced=new Set();const profiles=await this.list(folders.profiles);
   for(const p of profiles.filter(f=>f.mimeType===FOLDER)){
@@ -548,11 +610,11 @@ export class AccountCoordinator {
   const objects=await this.list(folders.objects);
   for(const file of objects){
    const match=/^([a-f0-9]{64})\.json$/.exec(file.name);
-   if(!match||referenced.has(match[1]))continue;
+   if(!match||referenced.has(match[1])||(targets&&!targets.has(match[1])))continue;
    const at=Date.parse(file.createdTime);
    // Keep newly staged uploads, unknown timestamps, and a full seven-day
    // rollback window. Failed uploads are resumable after content GC.
-   if(!Number.isFinite(at)||Date.now()-at<7*86400000)continue;
+   if(!targets&&(!Number.isFinite(at)||Date.now()-at<7*86400000))continue;
    // Invalidate before deletion so a failed/ambiguous DELETE cannot leave
    // a positive cache entry for a removed object.
    await this.ctx.storage.delete(indexKey(folders.objects,match[1]));
